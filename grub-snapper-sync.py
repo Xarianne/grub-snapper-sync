@@ -29,7 +29,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.3"
 
 DEFAULT_CONFIG_PATH = Path("/etc/grub-snapper-sync.conf")
 HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
