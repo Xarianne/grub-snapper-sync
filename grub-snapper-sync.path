@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch /.snapshots for Snapper changes to sync GRUB2 snapshot kernels
+Documentation=https://github.com/Xarianne/grub-snapper-sync
+ConditionPathIsDirectory=/.snapshots
+ConditionPathIsMountPoint=/boot
+
+[Path]
+PathModified=/.snapshots
+MakeDirectory=no
+Unit=grub-snapper-sync.service
+
+[Install]
+WantedBy=multi-user.target

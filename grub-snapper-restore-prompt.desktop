@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Btrfs Snapshot Restore Prompt
+Comment=Notify when booted into a read-only Btrfs snapshot and offer to promote it to working root
+Exec=/usr/libexec/grub-snapper-sync/snapshot-boot-notify
+Icon=system-reboot
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

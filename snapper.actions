@@ -1,0 +1,11 @@
+# DNF5 Snapper + GRUB2 kernel-sync action hooks
+# Installed at: /etc/dnf/libdnf5-plugins/actions.d/snapper.actions
+# Requires: libdnf5-plugin-actions, snapper, grub-snapper-sync
+
+# Create a Snapper 'pre' snapshot and pin its pre-transaction kernel/initramfs
+# before DNF5 modifies /boot or triggers dracut rebuilds.
+pre_transaction::::/usr/libexec/grub-snapper-sync/dnf5-snapper-pre ${pid}
+
+# Create the paired Snapper 'post' snapshot and sync the post-transaction
+# kernel/initramfs + GRUB2 submenu after the transaction completes.
+post_transaction::::/usr/libexec/grub-snapper-sync/dnf5-snapper-post ${tmp.snapper_pre_number} ${tmp.snapper_cmd_b64}

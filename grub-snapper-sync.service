@@ -1,0 +1,16 @@
+[Unit]
+Description=Sync Snapper Btrfs snapshots with /boot kernels and GRUB2 submenu
+Documentation=https://github.com/Xarianne/grub-snapper-sync
+After=local-fs.target boot.mount
+ConditionPathIsDirectory=/.snapshots
+ConditionPathIsMountPoint=/boot
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/bin/grub-snapper-sync
+Nice=10
+IOSchedulingClass=best-effort
+StandardOutput=journal
+StandardError=journal
