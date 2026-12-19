@@ -1,0 +1,16 @@
+# Packit configuration for Fedora Copr release builds
+# Docs: https://packit.dev/docs/configuration/
+
+specfile_path: grub-snapper-sync.spec
+upstream_package_name: grub-snapper-sync
+downstream_package_name: grub-snapper-sync
+upstream_tag_template: v{version}
+update_release: false
+
+jobs:
+  - job: copr_build
+    trigger: release
+    owner: xariann
+    project: tools
+    targets:
+      - fedora-all

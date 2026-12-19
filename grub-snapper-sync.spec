@@ -1,23 +1,11 @@
 Name:           grub-snapper-sync
 Version:        1.4
-Release:        %autorelease
+Release:        %{?autorelease}%{!?autorelease:1%{?dist}}
 Summary:        Bind Snapper Btrfs snapshots 1-to-1 with /boot kernels in GRUB2 with OverlayFS boot and snapshot promotion
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/Xarianne/grub-snapper-sync
-Source0:        grub-snapper-sync.py
-Source1:        dnf5-snapper-pre.sh
-Source2:        dnf5-snapper-post.sh
-Source3:        snapshot-boot-notify.sh
-Source4:        grub-snapper-sync.conf
-Source5:        snapper.actions
-Source6:        90-snapper-overlayfs.conf
-Source7:        grub-snapper-sync.path
-Source8:        grub-snapper-sync.service
-Source9:        grub-snapper-restore-prompt.desktop
-Source10:       org.fedora.grub-snapper-sync.policy
-Source11:       LICENSE
-Source12:       README.md
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 
 BuildArch:      noarch
 BuildRequires:  systemd-rpm-macros
@@ -46,10 +34,7 @@ notification prompt and CLI (--promote) to promote a booted snapshot into the
 active writable root subvolume.
 
 %prep
-%autosetup -c -T
-cp %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{SOURCE5} \
-   %{SOURCE6} %{SOURCE7} %{SOURCE8} %{SOURCE9} %{SOURCE10} %{SOURCE11} \
-   %{SOURCE12} .
+%autosetup
 find . -type f -name "*.sh" -exec sed -i 's/\r$//' {} +
 
 %build
@@ -58,6 +43,7 @@ find . -type f -name "*.sh" -exec sed -i 's/\r$//' {} +
 %check
 python3 -m py_compile grub-snapper-sync.py
 bash -n dnf5-snapper-pre.sh dnf5-snapper-post.sh snapshot-boot-notify.sh
+python3 -m unittest discover -s tests -v
 
 %install
 rm -rf %{buildroot}
