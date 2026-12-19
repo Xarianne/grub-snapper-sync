@@ -9,7 +9,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 ExecStartPre=/usr/bin/sleep 2
-ExecStart=/usr/bin/grub-snapper-sync
+ExecStart=/usr/bin/grub-snapper-sync --no-prompt
 Nice=10
 IOSchedulingClass=best-effort
 StandardOutput=journal

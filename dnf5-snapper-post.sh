@@ -55,5 +55,25 @@ snapper -c "${SNAPPER_CONFIG}" create \
 }
 
 if [[ -x "${SYNC_BIN}" ]]; then
-    "${SYNC_BIN}" --quiet >&2 || echo "dnf5-snapper-post: grub-snapper-sync reported an error." >&2
+    # Post-transaction runs after packages are already installed, so never abort or prompt.
+    # Buffer output so we only add a leading newline if warnings/errors were emitted,
+    # avoiding smashing into DNF5's progress bar line without cluttering clean runs.
+    sync_args=(--quiet --no-prompt --on-low-space continue)
+    if [[ -n "${DNF5_SNAPPER_CONFIG:-}" ]]; then
+        sync_args+=(--snapper-config "${DNF5_SNAPPER_CONFIG}")
+    fi
+    # Suppress redundant desktop popups when stderr is attached to a terminal
+    # (e.g. user just interactively chose [c] Continue during pre_transaction).
+    if [[ -t 2 ]]; then
+        sync_args+=(--no-notify)
+    fi
+    sync_out=""
+    sync_rc=0
+    sync_out="$("${SYNC_BIN}" "${sync_args[@]}" 2>&1)" || sync_rc=$?
+    if [[ -n "${sync_out}" ]]; then
+        printf '\n%s\n' "${sync_out}" >&2
+    fi
+    if [[ "${sync_rc}" -ne 0 ]]; then
+        echo "dnf5-snapper-post: grub-snapper-sync reported an error (rc=${sync_rc})." >&2
+    fi
 fi

@@ -136,13 +136,20 @@ class TestEndToEndSync(unittest.TestCase):
             mod_dir.mkdir(parents=True, exist_ok=True)
             (mod_dir / "modules.dep").write_text("", encoding="utf-8")
 
-    def _make_snap(self, snap_id: int, desc: str = "test", snap_type: str = "single"):
+    def _make_snap(
+        self,
+        snap_id: int,
+        desc: str = "test",
+        snap_type: str = "single",
+        cleanup: str = "",
+    ):
         return GSS.Snapshot(
             id=snap_id,
             snap_type=snap_type,
             pre_number="",
             date="2026-12-07 12:00:00",
             description=desc,
+            cleanup=cleanup,
         )
 
     def test_hardlink_dedup_drift_immunity_pruning_and_gc(self):
@@ -251,7 +258,7 @@ class TestEndToEndSync(unittest.TestCase):
         self.assertFalse(self.cfg.snapshot_boot_dir.exists())
         self.assertFalse(self.grub_cfg.exists())
 
-    def test_insufficient_boot_space_skips_copy_safely(self):
+    def test_insufficient_boot_space_abort_default_and_continue_override(self):
         k1 = "6.12.5-200.fc41.x86_64"
         self._install_boot_kernel(k1, b"vmlinuz-k1", b"initrd-k1")
         self._create_snapshot_fs(1, [k1])
@@ -261,11 +268,395 @@ class TestEndToEndSync(unittest.TestCase):
         with (
             mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
             mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS, "send_low_space_notification", return_value=True) as mock_notify,
         ):
-            rc = GSS.perform_sync(self.cfg, dry_run=False)
+            rc_abort = GSS.perform_sync(self.cfg, dry_run=False, interactive=False)
+            rc_continue = GSS.perform_sync(
+                self.cfg, dry_run=False, interactive=False, on_low_space="continue"
+            )
+
+        self.assertEqual(rc_abort, GSS.EXIT_INSUFFICIENT_BOOT_SPACE)
+        self.assertEqual(rc_continue, 0)
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("stopped", mock_notify.call_args_list[0].args[0].lower())
+        self.assertIn("skipped", mock_notify.call_args_list[1].args[0].lower())
+        self.assertFalse((self.cfg.snapshot_boot_dir / "1").exists())
+
+        # notify=False suppresses notifications even when cfg.notify_on_low_space is True
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS, "send_low_space_notification", return_value=True) as mock_notify_off,
+        ):
+            rc_quiet = GSS.perform_sync(
+                self.cfg, dry_run=False, interactive=False, on_low_space="continue", notify=False
+            )
+        self.assertEqual(rc_quiet, 0)
+        mock_notify_off.assert_not_called()
+
+    def test_plan_boot_space_cleanup_picks_oldest_bundle_and_excludes_ids(self):
+        k1 = "6.12.5-200.fc41.x86_64"
+        k2 = "6.12.6-200.fc41.x86_64"
+        k3 = "6.12.8-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"a" * 500, b"b" * 500)  # 1000 bytes
+        self._create_snapshot_fs(1, [k1])
+        self._create_snapshot_fs(2, [k1])
+        snaps = [self._make_snap(2, "second"), self._make_snap(1, "first")]
+
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        self._install_boot_kernel(k2, b"c" * 600, b"d" * 600)  # 1200 bytes
+        self._create_snapshot_fs(3, [k2])
+        snaps.insert(0, self._make_snap(3, "third"))
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        self._install_boot_kernel(k3, b"e" * 400, b"f" * 400)  # 800 bytes
+        self._create_snapshot_fs(4, [k3])
+        snaps.insert(0, self._make_snap(4, "newest"))
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        # Deficit of 900 bytes is covered by the oldest bundle (k1, snapshots #1 & #2, 1000 bytes).
+        plans, reclaimed = GSS.plan_boot_space_cleanup(self.cfg, snaps, deficit_bytes=900, exclude_ids={4})
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["snapshot_ids"], [1, 2])
+        self.assertEqual(reclaimed, 1000)
+
+        # Excluding #2 skips the entire k1 bundle and selects k2 (#3) instead.
+        plans2, reclaimed2 = GSS.plan_boot_space_cleanup(self.cfg, snaps, deficit_bytes=900, exclude_ids={2, 4})
+        self.assertEqual(len(plans2), 1)
+        self.assertEqual(plans2[0]["snapshot_ids"], [3])
+        self.assertEqual(reclaimed2, 1200)
+
+    def test_interactive_cleanup_prompt_delete_continue_and_abort(self):
+        k1 = "6.12.5-200.fc41.x86_64"
+        k2 = "6.12.8-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"a" * 500, b"b" * 500)
+        self._create_snapshot_fs(1, [k1])
+        snaps = [self._make_snap(1, "old kernel")]
+
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        # Now add snapshot #2 needing k2, and simulate tight space on first pass only.
+        self._install_boot_kernel(k2, b"c" * 500, b"d" * 500)
+        self._create_snapshot_fs(2, [k2])
+        snaps_with_new = [self._make_snap(2, "new kernel"), self._make_snap(1, "old kernel")]
+        active_snaps = list(snaps_with_new)
+        space_state = {"free": 100}  # Too low until #1 is deleted
+
+        def fake_disk_usage(_path):
+            return mock.Mock(free=space_state["free"], total=10_000_000)
+
+        def fake_delete(_cfg_name, ids, dry_run=False):
+            nonlocal active_snaps
+            active_snaps = [s for s in active_snaps if s.id not in ids]
+            space_state["free"] = 10_000_000
+            return True
+
+        # 1. User chooses 'a' (abort)
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", side_effect=lambda _: list(active_snaps)),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS.shutil, "disk_usage", side_effect=fake_disk_usage),
+            mock.patch.object(GSS, "_prompt_low_space_action", return_value="abort"),
+        ):
+            self.cfg.min_free_boot_mb = 0
+            rc_abort = GSS.perform_sync(self.cfg, dry_run=False, interactive=True, current_snapshot=2)
+        self.assertEqual(rc_abort, GSS.EXIT_INSUFFICIENT_BOOT_SPACE)
+        self.assertTrue((self.cfg.snapshot_boot_dir / "1").is_dir())
+        self.assertFalse((self.cfg.snapshot_boot_dir / "2").exists())
+
+        # 2. User chooses 'c' (continue)
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", side_effect=lambda _: list(active_snaps)),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS.shutil, "disk_usage", side_effect=fake_disk_usage),
+            mock.patch.object(GSS, "_prompt_low_space_action", return_value="continue"),
+        ):
+            rc_cont = GSS.perform_sync(self.cfg, dry_run=False, interactive=True, current_snapshot=2)
+        self.assertEqual(rc_cont, 0)
+        self.assertFalse((self.cfg.snapshot_boot_dir / "2").exists())
+
+        # 3. User chooses 'd' (delete suggested #1, retry, and succeed!)
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", side_effect=lambda _: list(active_snaps)),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS.shutil, "disk_usage", side_effect=fake_disk_usage),
+            mock.patch.object(GSS, "_prompt_low_space_action", return_value="delete"),
+            mock.patch.object(GSS, "delete_snapper_snapshots", side_effect=fake_delete) as mock_del,
+        ):
+            rc_del = GSS.perform_sync(self.cfg, dry_run=False, interactive=True, current_snapshot=2)
+        self.assertEqual(rc_del, 0)
+        mock_del.assert_called_once_with("root", [1], dry_run=False)
+        self.assertFalse((self.cfg.snapshot_boot_dir / "1").exists())
+        self.assertTrue((self.cfg.snapshot_boot_dir / "2" / "vmlinuz").is_file())
+
+    def test_load_config_low_space_policy_and_fallback(self):
+        cfg_file = self.root / "test.conf"
+        cfg_file.write_text(
+            "[general]\non_insufficient_boot_space = continue\nnotify_on_low_space = false\n",
+            encoding="utf-8",
+        )
+        loaded = GSS.load_config(cfg_file)
+        self.assertEqual(loaded.on_insufficient_boot_space, "continue")
+        self.assertFalse(loaded.notify_on_low_space)
+
+        cfg_file.write_text(
+            "[general]\non_insufficient_boot_space = bogus\n",
+            encoding="utf-8",
+        )
+        loaded_bad = GSS.load_config(cfg_file)
+        self.assertEqual(loaded_bad.on_insufficient_boot_space, "abort")
+
+    def test_open_tty_and_prompt_work_in_real_pty(self):
+        import pty
+        import select
+
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            action = GSS._prompt_low_space_action(
+                "Short on /boot space",
+                [1, 2],
+                [3],
+                can_cover_deficit=True,
+            )
+            os._exit(0 if action == "delete" else 1)
+
+        buf = bytearray()
+        sent = False
+        while True:
+            r, _, _ = select.select([master_fd], [], [], 2.0)
+            if not r:
+                break
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if not sent and b"Choice [d/c/a]:" in buf:
+                os.write(master_fd, b"d\n")
+                sent = True
+
+        os.close(master_fd)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(sent, f"Never saw prompt; output was: {buf.decode('utf-8', 'replace')}")
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+    def test_open_tty_returns_none_for_background_process_group(self):
+        import pty
+
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            # Put a child into a background process group on the same controlling TTY.
+            child_pid = os.fork()
+            if child_pid == 0:
+                os.setpgid(0, 0)
+                pair = GSS._open_tty()
+                if pair is not None:
+                    pair[0].close()
+                    pair[1].close()
+                    os._exit(2)
+                os._exit(0)
+            _, cstatus = os.waitpid(child_pid, 0)
+            os._exit(os.waitstatus_to_exitcode(cstatus))
+
+        os.close(master_fd)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+    def test_lock_remains_held_during_interactive_prompt(self):
+        import fcntl
+
+        k1 = "6.12.5-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"vmlinuz-k1", b"initrd-k1")
+        self._create_snapshot_fs(1, [k1])
+        self.cfg.min_free_boot_mb = 10_000_000
+        snaps = [self._make_snap(1, "no space")]
+        lock_was_held = False
+
+        def check_lock_prompt(*_args, **_kwargs):
+            nonlocal lock_was_held
+            with self.cfg.lock_file.open("r+", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    lock_was_held = True
+            return "abort"
+
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS, "_prompt_low_space_action", side_effect=check_lock_prompt),
+        ):
+            rc = GSS.perform_sync(self.cfg, dry_run=False, interactive=True)
+
+        self.assertEqual(rc, GSS.EXIT_INSUFFICIENT_BOOT_SPACE)
+        self.assertTrue(lock_was_held, "ExclusiveLock must stay held during interactive prompt")
+
+    def test_retry_exhaustion_stays_interactive_without_falling_into_non_interactive(self):
+        k1 = "6.12.5-200.fc41.x86_64"
+        k2 = "6.12.8-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"a" * 500, b"b" * 500)
+        self._create_snapshot_fs(1, [k1])
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=[self._make_snap(1, "old", cleanup="number")]),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        self._install_boot_kernel(k2, b"c" * 500, b"d" * 500)
+        self._create_snapshot_fs(2, [k2])
+        snaps = [self._make_snap(2, "new", cleanup="number"), self._make_snap(1, "old", cleanup="number")]
+        self.cfg.on_insufficient_boot_space = "continue"  # Must NOT auto-continue after retries!
+        self.cfg.min_free_boot_mb = 10_000_000
+
+        prompt_calls = []
+
+        def fake_prompt(_report, candidate_ids, _failed_ids, **kwargs):
+            prompt_calls.append((list(candidate_ids), kwargs.get("retry_exhausted", False)))
+            if kwargs.get("retry_exhausted"):
+                return "abort"
+            return "delete"
+
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS, "_prompt_low_space_action", side_effect=fake_prompt),
+            mock.patch.object(GSS, "delete_snapper_snapshots", return_value=True),
+            mock.patch.object(GSS, "send_low_space_notification", return_value=True) as mock_notify,
+        ):
+            rc = GSS.perform_sync(self.cfg, dry_run=False, interactive=True, current_snapshot=2)
+
+        self.assertEqual(rc, GSS.EXIT_INSUFFICIENT_BOOT_SPACE)
+        self.assertEqual(len(prompt_calls), GSS.MAX_CLEANUP_RETRIES + 1)
+        self.assertEqual(prompt_calls[-1], ([], True))
+        mock_notify.assert_not_called()
+
+    def test_current_snapshot_succeeding_does_not_abort_for_older_unsynced_snapshot(self):
+        k1 = "6.12.5-200.fc41.x86_64"
+        k2 = "6.12.8-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"a" * 500, b"b" * 500)
+        self._create_snapshot_fs(1, [k1])
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=[self._make_snap(1, "base")]),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        # Older snapshot #2 needs k2 (not in store -> low space), while current_snapshot #3 reuses k1 (in store).
+        self._install_boot_kernel(k2, b"c" * 500, b"d" * 500)
+        self._create_snapshot_fs(2, [k2])
+        self._create_snapshot_fs(3, [k1])
+        snaps = [self._make_snap(3, "current pre"), self._make_snap(2, "older skipped"), self._make_snap(1, "base")]
+        self.cfg.min_free_boot_mb = 10_000_000
+
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+            mock.patch.object(GSS, "_prompt_low_space_action") as mock_prompt,
+        ):
+            rc = GSS.perform_sync(self.cfg, dry_run=False, interactive=True, current_snapshot=3)
 
         self.assertEqual(rc, 0)
-        self.assertFalse((self.cfg.snapshot_boot_dir / "1").exists())
+        mock_prompt.assert_not_called()
+        self.assertTrue((self.cfg.snapshot_boot_dir / "3" / "vmlinuz").is_file())
+        self.assertFalse((self.cfg.snapshot_boot_dir / "2").exists())
+
+    def test_plan_prefers_auto_cleanup_bundles_over_manual_and_tags_report(self):
+        k1 = "6.12.5-200.fc41.x86_64"
+        k2 = "6.12.6-200.fc41.x86_64"
+        self._install_boot_kernel(k1, b"a" * 500, b"b" * 500)
+        self._install_boot_kernel(k2, b"c" * 500, b"d" * 500)
+        self._create_snapshot_fs(1, [k1])
+        self._create_snapshot_fs(2, [k2])
+        snaps = [
+            self._make_snap(2, "dnf upgrade", snap_type="pre", cleanup="number"),
+            self._make_snap(1, "golden baseline", snap_type="single", cleanup=""),
+        ]
+        with (
+            mock.patch.object(GSS, "list_snapper_snapshots", return_value=snaps),
+            mock.patch.object(GSS, "detect_boot_uuid", return_value="BOOT-UUID-1234"),
+        ):
+            self.assertEqual(GSS.perform_sync(self.cfg, dry_run=False, interactive=False), 0)
+
+        # Even though #1 is older, #2 has cleanup="number" so it should be picked before manual #1.
+        plans, _ = GSS.plan_boot_space_cleanup(self.cfg, snaps, deficit_bytes=800)
+        self.assertEqual([b["snapshot_ids"] for b in plans], [[2]])
+
+        # When both are needed, report tags manual and pre snapshots clearly.
+        plans_all, reclaimed_all = GSS.plan_boot_space_cleanup(self.cfg, snaps, deficit_bytes=2000)
+        self.assertEqual([b["snapshot_ids"] for b in plans_all], [[2], [1]])
+        err = GSS.InsufficientBootSpaceError("low", free_bytes=100, needed_bytes=1000, reserve_bytes=0)
+        report = GSS.format_low_space_report([(snaps[0], k2, err)], plans_all, reclaimed_all, self.cfg)
+        self.assertIn("[pre]", report)
+        self.assertIn("[single, manual]", report)
+        self.assertEqual(GSS._format_snapshot_label([3]), "snapshot #3")
+        self.assertEqual(GSS._format_snapshot_label([4, 3]), "snapshots #4, #3")
+
+    def test_send_low_space_notification_filters_system_uids_and_handles_timeout(self):
+        import subprocess
+
+        fake_run_user = self.root / "run_user"
+        for uid in ("42", "1000", "1001"):
+            d = fake_run_user / uid
+            d.mkdir(parents=True)
+            (d / "bus").write_text("", encoding="utf-8")
+
+        fake_pw = {
+            42: mock.Mock(pw_name="gdm", pw_shell="/sbin/nologin"),
+            1000: mock.Mock(pw_name="alice", pw_shell="/bin/bash"),
+            1001: mock.Mock(pw_name="svc", pw_shell="/usr/sbin/nologin"),
+        }
+        seen_cmds = []
+
+        def fake_run_cmd(cmd, **kwargs):
+            seen_cmds.append((cmd, kwargs))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        real_path = GSS.Path
+        with (
+            mock.patch.object(GSS.os, "geteuid", return_value=0),
+            mock.patch.object(GSS.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(GSS, "Path", side_effect=lambda p: fake_run_user if str(p) == "/run/user" else real_path(p)),
+            mock.patch.object(GSS.pwd, "getpwuid", side_effect=lambda uid: fake_pw[uid]),
+            mock.patch.object(GSS, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            ok = GSS.send_low_space_notification("Title", "Body")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(seen_cmds), 1)
+        cmd, kwargs = seen_cmds[0]
+        self.assertIn("alice", cmd)
+        self.assertTrue(any(arg.startswith("XDG_RUNTIME_DIR=") for arg in cmd))
+        self.assertEqual(kwargs.get("timeout"), GSS.NOTIFY_TIMEOUT_SECS)
+
+        # Timeout must be caught cleanly and return False.
+        with (
+            mock.patch.object(GSS.os, "geteuid", return_value=0),
+            mock.patch.object(GSS.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(GSS, "Path", side_effect=lambda p: fake_run_user if str(p) == "/run/user" else real_path(p)),
+            mock.patch.object(GSS.pwd, "getpwuid", side_effect=lambda uid: fake_pw[uid]),
+            mock.patch.object(GSS, "run_cmd", side_effect=subprocess.TimeoutExpired("notify-send", 5)),
+        ):
+            self.assertFalse(GSS.send_low_space_notification("Title", "Body"))
 
 
 class TestPromotionAndBootDetection(unittest.TestCase):

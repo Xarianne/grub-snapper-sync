@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -29,10 +30,14 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 DEFAULT_CONFIG_PATH = Path("/etc/grub-snapper-sync.conf")
 HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+EXIT_INSUFFICIENT_BOOT_SPACE = 75
+MAX_CLEANUP_RETRIES = 3
+MIN_HUMAN_UID = 1000
+NOTIFY_TIMEOUT_SECS = 5.0
 LOG = logging.getLogger("grub-snapper-sync")
 
 
@@ -42,6 +47,20 @@ class SyncError(RuntimeError):
 
 class InsufficientBootSpaceError(SyncError):
     """Raised when /boot does not have enough free space to store a new kernel."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        free_bytes: int = 0,
+        needed_bytes: int = 0,
+        reserve_bytes: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.free_bytes = free_bytes
+        self.needed_bytes = needed_bytes
+        self.reserve_bytes = reserve_bytes
+        self.deficit_bytes = max(0, (needed_bytes + reserve_bytes) - free_bytes)
 
 
 @dataclasses.dataclass
@@ -56,6 +75,8 @@ class Config:
     bls_entries_dir: Path = Path("/boot/loader/entries")
     lock_file: Path = Path("/run/grub-snapper-sync.lock")
     min_free_boot_mb: int = 150
+    on_insufficient_boot_space: str = "abort"
+    notify_on_low_space: bool = True
     selinux_restorecon: bool = True
     submenu_title: str = "Btrfs Snapshots"
     max_entries: int = 30
@@ -110,6 +131,17 @@ def load_config(path: Path) -> Config:
         cfg.bls_entries_dir = Path(g.get("bls_entries_dir", str(cfg.bls_entries_dir)).strip())
         cfg.lock_file = Path(g.get("lock_file", str(cfg.lock_file)).strip())
         cfg.min_free_boot_mb = g.getint("min_free_boot_mb", cfg.min_free_boot_mb)
+        raw_policy = g.get("on_insufficient_boot_space", cfg.on_insufficient_boot_space).strip().lower()
+        if raw_policy in ("abort", "continue"):
+            cfg.on_insufficient_boot_space = raw_policy
+        else:
+            LOG.warning(
+                "Invalid on_insufficient_boot_space value %r in %s; defaulting to 'abort'.",
+                raw_policy,
+                path,
+            )
+            cfg.on_insufficient_boot_space = "abort"
+        cfg.notify_on_low_space = g.getboolean("notify_on_low_space", cfg.notify_on_low_space)
         cfg.selinux_restorecon = g.getboolean("selinux_restorecon", cfg.selinux_restorecon)
 
     if parser.has_section("grub"):
@@ -142,6 +174,7 @@ def run_cmd(
     *,
     check: bool = True,
     capture: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     LOG.debug("Executing: %s", " ".join(cmd))
     return subprocess.run(
@@ -150,6 +183,7 @@ def run_cmd(
         text=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
+        timeout=timeout,
     )
 
 
@@ -492,7 +526,10 @@ def ensure_store_entry(
             f"Not enough free space on {cfg.boot_dir}: "
             f"{free_bytes // (1024 * 1024)} MiB free, need "
             f"{(needed_bytes + reserve_bytes) // (1024 * 1024)} MiB "
-            f"(includes {cfg.min_free_boot_mb} MiB reserve)."
+            f"(includes {cfg.min_free_boot_mb} MiB reserve).",
+            free_bytes=free_bytes,
+            needed_bytes=needed_bytes,
+            reserve_bytes=reserve_bytes,
         )
 
     if dry_run:
@@ -574,6 +611,7 @@ def sync_snapshot(
     cfg: Config,
     *,
     dry_run: bool,
+    space_errors: list[tuple[Snapshot, str, InsufficientBootSpaceError]] | None = None,
 ) -> SyncedEntry | None:
     """
     Bind a single snapshot 1-to-1 with its kernel & initramfs via hardlinks.
@@ -605,7 +643,11 @@ def sync_snapshot(
             kver, vmlinuz_src, initramfs_src, cfg, dry_run=dry_run
         )
     except InsufficientBootSpaceError as exc:
-        LOG.error("Snapshot #%d: %s", snap.id, exc)
+        if space_errors is not None:
+            space_errors.append((snap, kver, exc))
+            LOG.debug("Snapshot #%d: %s", snap.id, exc)
+        else:
+            LOG.error("Snapshot #%d: %s", snap.id, exc)
         return None
 
     base_options = read_base_kernel_options(cfg.bls_entries_dir, kver)
@@ -892,6 +934,7 @@ def print_status(cfg: Config) -> int:
     print(f"  Kernel store   : {cfg.kernel_store_dir}")
     print(f"  Snapshot links : {cfg.snapshot_boot_dir}")
     print(f"  GRUB config    : {cfg.grub_snapshots_cfg}")
+    print(f"  Low-space mode : {cfg.on_insufficient_boot_space}")
     print(f"  OverlayFS mode : {'enabled' if cfg.enable_overlayfs else 'disabled'}")
 
     store_entries = (
@@ -965,46 +1008,518 @@ class ExclusiveLock:
                 self._fh = None
 
 
-def perform_sync(cfg: Config, *, dry_run: bool = False) -> int:
-    """Run full sync cycle: prune -> GC -> sync snapshots -> write GRUB cfg -> restorecon."""
+def _fmt_mib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _format_snapshot_label(snap_ids: list[int]) -> str:
+    """Format snapshot IDs with singular/plural noun ('snapshot #3' or 'snapshots #4, #3')."""
+    noun = "snapshot" if len(snap_ids) == 1 else "snapshots"
+    return f"{noun} " + ", ".join(f"#{i}" for i in snap_ids)
+
+
+def plan_boot_space_cleanup(
+    cfg: Config,
+    snapshots: list[Snapshot],
+    deficit_bytes: int,
+    *,
+    exclude_ids: set[int] | None = None,
+) -> tuple[list[dict], int]:
+    """
+    Identify the oldest kernel bundle(s) in /boot/snapshot-kernels/ and all
+    active snapshots referencing them, so deleting those snapshots lets GC
+    reclaim enough space on /boot to cover `deficit_bytes`.
+
+    Bundles containing only auto-cleanup snapshots (cleanup != "") are preferred
+    before bundles that include manually pinned snapshots (cleanup == "").
+    """
+    excluded = set(exclude_ids or ())
+    if not cfg.snapshot_boot_dir.is_dir() or not cfg.kernel_store_dir.is_dir():
+        return ([], 0)
+
+    snap_by_id = {s.id: s for s in snapshots}
+    bundles: dict[str, dict] = {}
+
+    for entry in sorted(cfg.snapshot_boot_dir.iterdir()):
+        if not entry.is_dir() or not entry.name.isdigit():
+            continue
+        snap_id = int(entry.name)
+        meta = load_snapshot_meta(entry)
+        if not meta:
+            continue
+        store_key = meta.get("store_key", "")
+        if not store_key:
+            continue
+        store_path = cfg.kernel_store_dir / store_key
+        if not store_path.is_dir():
+            continue
+
+        info = bundles.setdefault(
+            store_key,
+            {
+                "store_key": store_key,
+                "kernel_version": meta["kernel_version"],
+                "size_bytes": 0,
+                "snapshot_ids": [],
+                "snapshots": [],
+            },
+        )
+        info["snapshot_ids"].append(snap_id)
+        if snap_id in snap_by_id:
+            info["snapshots"].append(snap_by_id[snap_id])
+
+    candidates: list[dict] = []
+    for store_key, info in bundles.items():
+        snap_ids = sorted(set(info["snapshot_ids"]))
+        if any(sid in excluded for sid in snap_ids):
+            continue
+        store_path = cfg.kernel_store_dir / store_key
+        size_bytes = sum(
+            (store_path / fname).stat().st_size
+            for fname in ("vmlinuz", "initramfs.img")
+            if (store_path / fname).is_file()
+        )
+        if size_bytes <= 0:
+            continue
+        info["snapshot_ids"] = snap_ids
+        info["snapshots"] = sorted(info["snapshots"], key=lambda s: s.id)
+        info["size_bytes"] = size_bytes
+        candidates.append(info)
+
+    # Prefer auto-cleanup bundles over bundles containing manually pinned snapshots
+    # (cleanup == ""), then oldest bundles first (lowest max referencing snapshot ID).
+    candidates.sort(
+        key=lambda b: (
+            int(any(not s.cleanup for s in b["snapshots"])),
+            max(b["snapshot_ids"]),
+            min(b["snapshot_ids"]),
+            b["store_key"],
+        )
+    )
+
+    selected: list[dict] = []
+    reclaimed = 0
+    for bundle in candidates:
+        selected.append(bundle)
+        reclaimed += bundle["size_bytes"]
+        if deficit_bytes > 0 and reclaimed >= deficit_bytes:
+            break
+
+    return (selected, reclaimed)
+
+
+def format_low_space_report(
+    space_errors: list[tuple[Snapshot, str, InsufficientBootSpaceError]],
+    plans: list[dict],
+    reclaimed_bytes: int,
+    cfg: Config,
+) -> str:
+    """Format a clear human-readable warning and cleanup recommendation."""
+    lines: list[str] = []
+    for snap, kver, err in space_errors:
+        lines.append(
+            f"Not enough free space on {cfg.boot_dir} to save the kernel for snapshot #{snap.id} ({kver})."
+        )
+        lines.append(
+            f"  Free: {_fmt_mib(err.free_bytes)} | "
+            f"Needed: {_fmt_mib(err.needed_bytes + err.reserve_bytes)} "
+            f"(includes {cfg.min_free_boot_mb} MiB reserve) | "
+            f"Short by: {_fmt_mib(err.deficit_bytes)}"
+        )
+
+    all_ids = sorted({sid for b in plans for sid in b["snapshot_ids"]})
+    if plans and all_ids:
+        lines.append("")
+        lines.append(
+            f"Deleting these older snapshots would free ~{_fmt_mib(reclaimed_bytes)} on {cfg.boot_dir}:"
+        )
+        for bundle in plans:
+            lines.append(f"  - Kernel {bundle['kernel_version']} ({_fmt_mib(bundle['size_bytes'])}):")
+            snap_map = {s.id: s for s in bundle["snapshots"]}
+            for sid in bundle["snapshot_ids"]:
+                s = snap_map.get(sid)
+                if s:
+                    desc = re.sub(r"\s+", " ", s.description).strip()
+                    if len(desc) > 50:
+                        desc = desc[:47].rstrip() + "..."
+                    parts = [f"#{sid}"]
+                    if s.date:
+                        parts.append(s.date)
+                    tags: list[str] = []
+                    if s.snap_type:
+                        tags.append(s.snap_type)
+                    if not s.cleanup:
+                        tags.append("manual")
+                    if tags:
+                        parts.append(f"[{', '.join(tags)}]")
+                    if desc:
+                        parts.append(desc)
+                    lines.append("      " + "  ".join(parts))
+                else:
+                    lines.append(f"      #{sid}")
+        id_str = " ".join(str(i) for i in all_ids)
+        lines.append("")
+        lines.append(f"Manual command: sudo snapper -c {cfg.snapper_config} delete {id_str}")
+    else:
+        lines.append("")
+        lines.append(
+            f"No older snapshot kernel bundles can be deleted to free space on {cfg.boot_dir}."
+        )
+        lines.append(
+            f"Try removing unused kernels or checking usage with: sudo grub-snapper-sync --status"
+        )
+
+    return "\n".join(lines)
+
+
+def send_low_space_notification(title: str, body: str) -> bool:
+    """Best-effort critical desktop notification for non-interactive low-space warnings."""
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        LOG.debug("notify-send not found; skipping desktop notification.")
+        return False
+
+    base_args = [
+        notify_bin,
+        "--urgency=critical",
+        "--app-name=grub-snapper-sync",
+        "--icon=drive-harddisk",
+        title,
+        body,
+    ]
+
+    if os.geteuid() != 0:
+        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            return False
+        try:
+            res = run_cmd(base_args, check=False, timeout=NOTIFY_TIMEOUT_SECS)
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            LOG.debug("notify-send failed or timed out.")
+            return False
+
+    runuser_bin = shutil.which("runuser")
+    if not runuser_bin:
+        LOG.debug("runuser not found; skipping desktop notification from root.")
+        return False
+
+    sent = False
+    run_user_dir = Path("/run/user")
+    if not run_user_dir.is_dir():
+        return False
+
+    nologin_shells = {"/sbin/nologin", "/usr/sbin/nologin", "/bin/false", "/usr/bin/false"}
+    uid_dirs = sorted(
+        (p for p in run_user_dir.iterdir() if p.name.isdigit() and int(p.name) >= MIN_HUMAN_UID),
+        key=lambda p: int(p.name),
+    )
+    for uid_dir in uid_dirs:
+        bus_path = uid_dir / "bus"
+        if not bus_path.exists():
+            continue
+        try:
+            pw = pwd.getpwuid(int(uid_dir.name))
+        except KeyError:
+            continue
+        if pw.pw_shell in nologin_shells:
+            continue
+        cmd = [
+            runuser_bin,
+            "-u",
+            pw.pw_name,
+            "--",
+            "env",
+            f"XDG_RUNTIME_DIR={uid_dir}",
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus_path}",
+            *base_args,
+        ]
+        try:
+            res = run_cmd(cmd, check=False, timeout=NOTIFY_TIMEOUT_SECS)
+        except (OSError, subprocess.TimeoutExpired):
+            LOG.debug("notify-send for user %s failed or timed out.", pw.pw_name)
+            continue
+        if res.returncode == 0:
+            sent = True
+    return sent
+
+
+def delete_snapper_snapshots(snapper_config: str, snap_ids: list[int], *, dry_run: bool) -> bool:
+    """Delete specified snapshot IDs via snapper."""
+    if not snap_ids:
+        return False
+    cmd = ["snapper", "-c", snapper_config, "delete", *(str(i) for i in snap_ids)]
+    if dry_run:
+        LOG.info("[dry-run] Would run: %s", " ".join(cmd))
+        return True
+    try:
+        res = run_cmd(cmd, check=False)
+    except FileNotFoundError:
+        LOG.error("snapper executable not found in PATH.")
+        return False
+    if res.returncode != 0:
+        stderr = (res.stderr or res.stdout or "").strip()
+        LOG.error("snapper delete failed (rc=%d): %s", res.returncode, stderr)
+        return False
+    LOG.info("Deleted snapshots: %s", ", ".join(f"#{i}" for i in snap_ids))
+    return True
+
+
+def _open_tty():
+    """
+    Open /dev/tty as separate (read, write) streams for non-seekable TTY devices,
+    only when this process is in the foreground process group (preventing SIGTTIN).
+    """
+    tty_r = None
+    tty_w = None
+    try:
+        tty_r = open("/dev/tty", "r", encoding="utf-8", errors="replace")
+        if os.tcgetpgrp(tty_r.fileno()) != os.getpgrp():
+            tty_r.close()
+            return None
+        tty_w = open("/dev/tty", "w", encoding="utf-8", errors="replace")
+        return (tty_r, tty_w)
+    except OSError:
+        if tty_r is not None:
+            tty_r.close()
+        if tty_w is not None:
+            tty_w.close()
+        return None
+
+
+def _prompt_low_space_action(
+    report: str,
+    candidate_ids: list[int],
+    failed_ids: list[int],
+    *,
+    can_cover_deficit: bool,
+    retry_exhausted: bool = False,
+) -> str | None:
+    """
+    Prompt the user via /dev/tty when /boot is too full.
+    Returns 'delete', 'continue', 'abort', or None if no interactive TTY is available.
+    """
+    pair = _open_tty()
+    if pair is None:
+        return None
+    tty_r, tty_w = pair
+
+    try:
+        with tty_r, tty_w:
+            failed_label = _format_snapshot_label(failed_ids)
+            tty_w.write("\n" + "=" * 72 + "\n")
+            tty_w.write("WARNING: Insufficient /boot space for grub-snapper-sync\n")
+            tty_w.write("=" * 72 + "\n")
+            tty_w.write(report + "\n\n")
+            if retry_exhausted:
+                tty_w.write("Note: Maximum automatic cleanup attempts reached.\n\n")
+            if candidate_ids and not retry_exhausted:
+                if not can_cover_deficit:
+                    tty_w.write("Note: Deleting these snapshots may still not free the full amount needed.\n\n")
+                tty_w.write("Choose an action:\n")
+                tty_w.write("  [d] Delete these snapshots to free /boot space and retry\n")
+                tty_w.write(f"  [c] Continue without a bootable GRUB entry for {failed_label}\n")
+                tty_w.write("  [a] Abort (default)\n")
+                tty_w.write("Choice [d/c/a]: ")
+                valid = {"d": "delete", "delete": "delete", "c": "continue", "continue": "continue", "a": "abort", "abort": "abort", "": "abort"}
+            else:
+                tty_w.write("Choose an action:\n")
+                tty_w.write(f"  [c] Continue without a bootable GRUB entry for {failed_label}\n")
+                tty_w.write("  [a] Abort (default)\n")
+                tty_w.write("Choice [c/a]: ")
+                valid = {"c": "continue", "continue": "continue", "a": "abort", "abort": "abort", "": "abort"}
+            tty_w.flush()
+
+            try:
+                raw = tty_r.readline()
+            except (EOFError, KeyboardInterrupt):
+                tty_w.write("\n")
+                tty_w.flush()
+                return "abort"
+
+            if raw == "":
+                # EOF
+                return "abort"
+
+            choice = raw.strip().lower()
+            action = valid.get(choice, "abort")
+            if choice not in valid:
+                tty_w.write("Unrecognized choice; aborting.\n")
+                tty_w.flush()
+            return action
+    except OSError:
+        return None
+
+
+def _run_sync_once(
+    cfg: Config,
+    *,
+    dry_run: bool,
+) -> tuple[
+    list[Snapshot],
+    list[SyncedEntry],
+    list[tuple[Snapshot, str, InsufficientBootSpaceError]],
+    int,
+    int,
+    bool,
+]:
+    """Execute one sync pass (caller holds ExclusiveLock): prune -> GC -> sync -> GRUB cfg -> restorecon."""
+    snapshots = list_snapper_snapshots(cfg.snapper_config)
+    active_ids = {s.id for s in snapshots}
+    LOG.debug("Found %d active Snapper snapshots.", len(snapshots))
+
+    # 1. Prune deleted snapshots and GC unreferenced kernel bundles FIRST to free /boot space.
+    pruned_snaps = prune_deleted_snapshots(active_ids, cfg, dry_run=dry_run)
+    pruned_store = gc_kernel_store(cfg, dry_run=dry_run)
+
+    # 2. Sync each active snapshot 1-to-1 with its kernel & initramfs.
+    synced_entries: list[SyncedEntry] = []
+    space_errors: list[tuple[Snapshot, str, InsufficientBootSpaceError]] = []
+    for snap in snapshots:
+        entry = sync_snapshot(snap, cfg, dry_run=dry_run, space_errors=space_errors)
+        if entry is not None:
+            synced_entries.append(entry)
+
+    # 3. Generate and validate /boot/grub2/snapshots.cfg.
+    snapshots_subvol = detect_snapshots_subvol(cfg)
+    boot_uuid = detect_boot_uuid(cfg.boot_dir)
+    grub_cfg_text = render_snapshots_cfg(synced_entries, snapshots_subvol, boot_uuid, cfg)
+    cfg_updated = write_grub_snapshots_cfg(grub_cfg_text, cfg, dry_run=dry_run)
+
+    # 4. Run one final GC pass in case a partial entry was cleaned up, then restorecon.
+    pruned_store += gc_kernel_store(cfg, dry_run=dry_run)
+    run_restorecon(
+        [cfg.snapshot_boot_dir, cfg.kernel_store_dir, cfg.grub_snapshots_cfg],
+        cfg,
+        dry_run=dry_run,
+    )
+
+    LOG.info(
+        "Sync complete: %d synced, %d snapshots pruned, %d kernel bundles GC'd, grub_cfg=%s",
+        len(synced_entries),
+        pruned_snaps,
+        pruned_store,
+        "updated" if cfg_updated else "unchanged",
+    )
+    return (snapshots, synced_entries, space_errors, pruned_snaps, pruned_store, cfg_updated)
+
+
+def perform_sync(
+    cfg: Config,
+    *,
+    dry_run: bool = False,
+    interactive: bool = True,
+    current_snapshot: int | None = None,
+    on_low_space: str | None = None,
+    notify: bool | None = None,
+) -> int:
+    """Run full sync cycle, handling insufficient /boot space with optional cleanup prompt."""
+    policy = (on_low_space or cfg.on_insufficient_boot_space or "abort").strip().lower()
+    if policy not in ("abort", "continue"):
+        policy = "abort"
+    should_notify = cfg.notify_on_low_space if notify is None else notify
+
+    # Hold ExclusiveLock across the full sync + interactive prompt + cleanup loop so
+    # grub-snapper-sync.service (triggered by /.snapshots path watch) waits cleanly
+    # instead of racing during the prompt or snapper delete.
     with ExclusiveLock(cfg.lock_file, enabled=not dry_run):
-        snapshots = list_snapper_snapshots(cfg.snapper_config)
-        active_ids = {s.id for s in snapshots}
-        LOG.debug("Found %d active Snapper snapshots.", len(snapshots))
+        retries_left = MAX_CLEANUP_RETRIES
+        while True:
+            snapshots, _synced, space_errors, _pruned_snaps, _pruned_store, _updated = _run_sync_once(
+                cfg, dry_run=dry_run
+            )
+            if not space_errors:
+                return 0
 
-        # 1. Prune deleted snapshots and GC unreferenced kernel bundles FIRST to free /boot space.
-        pruned_snaps = prune_deleted_snapshots(active_ids, cfg, dry_run=dry_run)
-        pruned_store = gc_kernel_store(cfg, dry_run=dry_run)
+            deficit_bytes = max(err.deficit_bytes for _, _, err in space_errors)
+            failed_ids = [snap.id for snap, _, _ in space_errors]
+            exclude_ids = set(failed_ids)
+            if current_snapshot is not None:
+                exclude_ids.add(current_snapshot)
+            booted_id = detect_booted_snapshot_id()
+            if booted_id is not None:
+                exclude_ids.add(booted_id)
 
-        # 2. Sync each active snapshot 1-to-1 with its kernel & initramfs.
-        synced_entries: list[SyncedEntry] = []
-        for snap in snapshots:
-            entry = sync_snapshot(snap, cfg, dry_run=dry_run)
-            if entry is not None:
-                synced_entries.append(entry)
+            plans, reclaimed_bytes = plan_boot_space_cleanup(
+                cfg, snapshots, deficit_bytes, exclude_ids=exclude_ids
+            )
+            candidate_ids = sorted({sid for b in plans for sid in b["snapshot_ids"]})
+            report = format_low_space_report(space_errors, plans, reclaimed_bytes, cfg)
 
-        # 3. Generate and validate /boot/grub2/snapshots.cfg.
-        snapshots_subvol = detect_snapshots_subvol(cfg)
-        boot_uuid = detect_boot_uuid(cfg.boot_dir)
-        grub_cfg_text = render_snapshots_cfg(synced_entries, snapshots_subvol, boot_uuid, cfg)
-        cfg_updated = write_grub_snapshots_cfg(grub_cfg_text, cfg, dry_run=dry_run)
+            # If invoked for a specific current_snapshot (e.g. DNF5 pre_transaction) and
+            # that snapshot itself synced fine, do not block/abort the transaction or risk
+            # orphaning its /boot entry because of unrelated older unsynced snapshots.
+            if current_snapshot is not None and current_snapshot not in failed_ids:
+                LOG.warning(
+                    "Snapshot #%d synced successfully, but older %s could not be saved due to low %s space:\n%s",
+                    current_snapshot,
+                    _format_snapshot_label(failed_ids),
+                    cfg.boot_dir,
+                    report,
+                )
+                return 0
 
-        # 4. Run one final GC pass in case a partial entry was cleaned up, then restorecon.
-        pruned_store += gc_kernel_store(cfg, dry_run=dry_run)
-        run_restorecon(
-            [cfg.snapshot_boot_dir, cfg.kernel_store_dir, cfg.grub_snapshots_cfg],
-            cfg,
-            dry_run=dry_run,
-        )
+            if dry_run:
+                LOG.warning("%s", report)
+                return EXIT_INSUFFICIENT_BOOT_SPACE if policy == "abort" else 0
 
-        LOG.info(
-            "Sync complete: %d synced, %d snapshots pruned, %d kernel bundles GC'd, grub_cfg=%s",
-            len(synced_entries),
-            pruned_snaps,
-            pruned_store,
-            "updated" if cfg_updated else "unchanged",
-        )
-        return 0
+            if interactive:
+                exhausted = retries_left <= 0
+                action = _prompt_low_space_action(
+                    report,
+                    [] if exhausted else candidate_ids,
+                    failed_ids,
+                    can_cover_deficit=(not exhausted and reclaimed_bytes >= deficit_bytes),
+                    retry_exhausted=exhausted,
+                )
+                if action == "delete" and not exhausted:
+                    if delete_snapper_snapshots(cfg.snapper_config, candidate_ids, dry_run=False):
+                        retries_left -= 1
+                        continue
+                    LOG.error("Could not delete suggested snapshots; aborting.")
+                    return EXIT_INSUFFICIENT_BOOT_SPACE
+                if action == "continue":
+                    LOG.warning(
+                        "Continuing without bootable GRUB entries for %s.",
+                        _format_snapshot_label(failed_ids),
+                    )
+                    return 0
+                if action == "abort":
+                    LOG.error("Aborted due to insufficient free space on %s.", cfg.boot_dir)
+                    return EXIT_INSUFFICIENT_BOOT_SPACE
+
+            # Non-interactive path (GUI updater, unattended update, systemd watcher, or --no-prompt)
+            LOG.error("%s", report)
+            if should_notify:
+                failed_label = _format_snapshot_label(failed_ids)
+                if candidate_ids:
+                    id_str = " ".join(str(i) for i in candidate_ids)
+                    body = (
+                        f"Could not save kernel for {failed_label} "
+                        f"(free space below {cfg.min_free_boot_mb} MiB reserve). "
+                        f"Delete older snapshots to free ~{_fmt_mib(reclaimed_bytes)}: "
+                        f"sudo snapper -c {cfg.snapper_config} delete {id_str}"
+                    )
+                else:
+                    body = (
+                        f"Could not save kernel for {failed_label} "
+                        f"(free space below {cfg.min_free_boot_mb} MiB reserve). "
+                        f"Check usage with: sudo grub-snapper-sync --status"
+                    )
+                if policy == "abort":
+                    notif_title = "Low /boot space — Snapshot sync stopped"
+                    body += " (Operation stopped.)"
+                else:
+                    notif_title = "Low /boot space — Snapshot skipped from GRUB"
+                    body += " (Continued without a bootable GRUB entry.)"
+                send_low_space_notification(notif_title, body)
+
+            if policy == "continue":
+                LOG.warning(
+                    "on_insufficient_boot_space=continue; proceeding without bootable GRUB entries for %s.",
+                    _format_snapshot_label(failed_ids),
+                )
+                return 0
+            return EXIT_INSUFFICIENT_BOOT_SPACE
 
 
 def detect_booted_snapshot_id(cmdline: str | None = None) -> int | None:
@@ -1362,6 +1877,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         help="Override maximum number of entries in the GRUB submenu (0 = unlimited).",
     )
+    parser.add_argument(
+        "--on-low-space",
+        choices=("abort", "continue"),
+        default=None,
+        help="Override behavior when /boot has insufficient space (default from config: abort).",
+    )
+    parser.add_argument(
+        "--current-snapshot",
+        type=int,
+        default=None,
+        metavar="SNAPSHOT_ID",
+        help="Snapshot ID being created now (excluded from cleanup suggestions).",
+    )
+    parser.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Never prompt interactively on low /boot space (for unattended/scripted runs).",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Suppress desktop notifications on low /boot space for this run.",
+    )
     overlay_group = parser.add_mutually_exclusive_group()
     overlay_group.add_argument(
         "--overlayfs",
@@ -1446,7 +1984,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        return perform_sync(cfg, dry_run=args.dry_run)
+        return perform_sync(
+            cfg,
+            dry_run=args.dry_run,
+            interactive=not args.no_prompt,
+            current_snapshot=args.current_snapshot,
+            on_low_space=args.on_low_space,
+            notify=False if args.no_notify else None,
+        )
     except SyncError as exc:
         LOG.error("%s", exc)
         return 1

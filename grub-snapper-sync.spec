@@ -1,5 +1,5 @@
 Name:           grub-snapper-sync
-Version:        1.3
+Version:        1.4
 Release:        %autorelease
 Summary:        Bind Snapper Btrfs snapshots 1-to-1 with /boot kernels in GRUB2 with OverlayFS boot and snapshot promotion
 
@@ -120,7 +120,7 @@ EOF
     fi
 
     if [ -f /etc/snapper/configs/root ]; then
-        %{_bindir}/grub-snapper-sync --quiet >/dev/null 2>&1 || :
+        %{_bindir}/grub-snapper-sync --quiet --no-prompt --on-low-space continue --no-notify >/dev/null 2>&1 || :
     fi
 fi
 

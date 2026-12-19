@@ -58,8 +58,24 @@ fi
 
 # Pin the exact pre-transaction vmlinuz & initramfs BEFORE DNF5 can prune old
 # kernels or run dracut rebuilds during the transaction.
+# If /boot is too full, grub-snapper-sync offers to delete old snapshots (in a
+# TTY) or sends a desktop notification and exits 75 to abort when configured.
+sync_rc=0
 if [[ -x "${SYNC_BIN}" ]]; then
-    "${SYNC_BIN}" --quiet >&2 || echo "dnf5-snapper-pre: grub-snapper-sync reported an error." >&2
+    sync_args=(--quiet --current-snapshot "${pre_num}")
+    if [[ -n "${DNF5_SNAPPER_CONFIG:-}" ]]; then
+        sync_args+=(--snapper-config "${DNF5_SNAPPER_CONFIG}")
+    fi
+    "${SYNC_BIN}" "${sync_args[@]}" >&2 || sync_rc=$?
+fi
+
+if [[ "${sync_rc}" -eq 75 ]]; then
+    # Remove the unused 'pre' snapshot so an aborted transaction leaves no orphan.
+    snapper -c "${SNAPPER_CONFIG}" delete "${pre_num}" >/dev/null 2>&1 || true
+    echo "dnf5-snapper-pre: aborting transaction due to insufficient /boot space (bypass with DNF5_SNAPPER_SKIP=1)." >&2
+    exit 75
+elif [[ "${sync_rc}" -ne 0 ]]; then
+    echo "dnf5-snapper-pre: grub-snapper-sync reported an error (rc=${sync_rc})." >&2
 fi
 
 cmd_b64="$(printf '%s' "${cmd_desc}" | base64 -w 0)"
