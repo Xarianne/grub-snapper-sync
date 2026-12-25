@@ -1,6 +1,6 @@
 # GRUB Snapper Sync [![Copr build status](https://copr.fedorainfracloud.org/coprs/xariann/tools/package/grub-snapper-sync/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/xariann/tools/package/grub-snapper-sync/)
 
-Bootable Btrfs snapshots for Fedora GRUB2: a Fedora-native replacement for `grub-btrfs` inspired by `limine-snapper-sync`. Works out of the box with **LUKS2 full-disk encryption** (encrypted Btrfs root + separate `ext4` `/boot`), **stock signed Secure Boot**, and **SELinux Enforcing**.
+Bootable Btrfs snapshots for Fedora GRUB2: a Fedora-native replacement for `grub-btrfs` inspired by `limine-snapper-sync`. Works out of the box with **LUKS2 full-disk encryption** (encrypted Btrfs root + separate `ext4` `/boot`), **stock signed Secure Boot**, and **SELinux Enforcing**. Recommend /boot partition size 2 to 4 GB. 
 
 ## In Plain English
 
